@@ -409,7 +409,8 @@ mod tests {
 
     #[test]
     fn empty_config() {
-        toml::from_str::<UiConfig>("").unwrap();
+        let config = toml::from_str::<UiConfig>("").unwrap();
+        assert!(config.font.ligatures);
     }
 
     fn yaml_to_toml(contents: &str) -> String {

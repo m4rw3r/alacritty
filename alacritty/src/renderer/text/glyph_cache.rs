@@ -5,6 +5,7 @@ use crossfont::{
     Error as RasterizerError, FontDesc, FontKey, GlyphKey, Metrics, Rasterize, RasterizedGlyph,
     Rasterizer, Size, Slant, Style, Weight,
 };
+use harfbuzz_rs::{Feature, Owned, UnicodeBuffer};
 use log::{error, info};
 use unicode_width::UnicodeWidthChar;
 
@@ -25,7 +26,7 @@ pub trait LoadGlyph {
     fn clear(&mut self);
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct Glyph {
     pub tex_id: GLuint,
     pub multicolor: bool,
@@ -39,6 +40,13 @@ pub struct Glyph {
     pub uv_height: f32,
 }
 
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
+struct ShapedGlyphKey {
+    font_key: FontKey,
+    glyph_index: u32,
+    size: Size,
+}
+
 /// Naïve glyph cache.
 ///
 /// Currently only keyed by `char`, and thus not possible to hold different
@@ -46,6 +54,9 @@ pub struct Glyph {
 pub struct GlyphCache {
     /// Cache of buffered glyphs.
     cache: HashMap<GlyphKey, Glyph, RandomState>,
+
+    /// Cache of buffered shaped glyphs.
+    shaped_cache: HashMap<ShapedGlyphKey, Glyph, RandomState>,
 
     /// Rasterizer for loading new glyphs.
     rasterizer: Rasterizer,
@@ -74,6 +85,15 @@ pub struct GlyphCache {
     /// Font metrics.
     metrics: Metrics,
 
+    /// Cached harfbuzz fonts per crossfont key.
+    fonts: HashMap<FontKey, Owned<harfbuzz_rs::Font<'static>>, RandomState>,
+
+    /// OpenType features used for shaping.
+    font_features: Box<[Feature]>,
+
+    /// Whether ligatures are enabled.
+    ligatures: bool,
+
     /// Whether to use the built-in font for box drawing characters.
     builtin_box_drawing: bool,
 }
@@ -83,8 +103,15 @@ impl GlyphCache {
         let (regular, bold, italic, bold_italic) = Self::compute_font_keys(font, &mut rasterizer)?;
 
         let metrics = GlyphCache::load_font_metrics(&mut rasterizer, font, regular)?;
+        let font_features: Box<[Feature]> = if font.ligatures {
+            Box::new([Feature::new(b"liga", 1, ..), Feature::new(b"calt", 1, ..)])
+        } else {
+            Box::new([])
+        };
+
         Ok(Self {
             cache: Default::default(),
+            shaped_cache: Default::default(),
             rasterizer,
             font_size: font.size(),
             font_key: regular,
@@ -94,6 +121,9 @@ impl GlyphCache {
             font_offset: font.offset,
             glyph_offset: font.glyph_offset,
             metrics,
+            fonts: Default::default(),
+            font_features,
+            ligatures: font.ligatures,
             builtin_box_drawing: font.builtin_box_drawing,
         })
     }
@@ -188,6 +218,83 @@ impl GlyphCache {
         FontDesc::new(desc.family.clone(), style)
     }
 
+    #[inline]
+    pub fn ligatures_enabled(&self) -> bool {
+        self.ligatures
+    }
+
+    fn get_by_index<L>(
+        &mut self,
+        font_key: FontKey,
+        glyph_index: u32,
+        character: char,
+        loader: &mut L,
+    ) -> Glyph
+    where
+        L: LoadGlyph + ?Sized,
+    {
+        let key = ShapedGlyphKey { font_key, glyph_index, size: self.font_size };
+        if let Some(glyph) = self.shaped_cache.get(&key) {
+            return *glyph;
+        }
+
+        let glyph_key = GlyphKey { font_key, character, size: self.font_size };
+        let glyph = match self.rasterizer.get_glyph_by_index(glyph_key, glyph_index) {
+            Ok(rasterized) => self.load_glyph(loader, rasterized),
+            Err(_) => self.get(glyph_key, loader, true),
+        };
+
+        *self.shaped_cache.entry(key).or_insert(glyph)
+    }
+
+    fn get_harfbuzz_font(
+        &mut self,
+        font_key: FontKey,
+    ) -> Option<&Owned<harfbuzz_rs::Font<'static>>> {
+        if self.fonts.contains_key(&font_key) {
+            return self.fonts.get(&font_key);
+        }
+
+        let (font_path, font_index) = self.rasterizer.font_location(font_key).ok()?;
+        let face = harfbuzz_rs::Face::from_file(font_path, font_index).ok()?;
+        let font = harfbuzz_rs::Font::new(face);
+        self.fonts.insert(font_key, font);
+
+        self.fonts.get(&font_key)
+    }
+
+    pub fn shape_run<L>(&mut self, text: &str, font_key: FontKey, loader: &mut L) -> Option<Vec<Glyph>>
+    where
+        L: LoadGlyph + ?Sized,
+    {
+        if !self.ligatures || text.is_empty() {
+            return None;
+        }
+
+        let font_features = self.font_features.clone();
+        let output = {
+            let font = self.get_harfbuzz_font(font_key)?;
+            let buffer = UnicodeBuffer::new().add_str(text);
+            harfbuzz_rs::shape(font, buffer, &font_features)
+        };
+
+        let glyphs = output
+            .get_glyph_infos()
+            .iter()
+            .map(|glyph_info| {
+                let cluster = usize::try_from(glyph_info.cluster).ok();
+                let fallback_char = cluster
+                    .and_then(|cluster| text.get(cluster..))
+                    .and_then(|text| text.chars().next())
+                    .unwrap_or(' ');
+
+                self.get_by_index(font_key, glyph_info.codepoint, fallback_char, loader)
+            })
+            .collect();
+
+        Some(glyphs)
+    }
+
     /// Get a glyph from the font.
     ///
     /// If the glyph has never been loaded before, it will be rasterized and inserted into the
@@ -272,6 +379,7 @@ impl GlyphCache {
     pub fn reset_glyph_cache<L: LoadGlyph>(&mut self, loader: &mut L) {
         loader.clear();
         self.cache = Default::default();
+        self.shaped_cache = Default::default();
 
         self.load_common_glyphs(loader);
     }
@@ -299,6 +407,14 @@ impl GlyphCache {
         self.italic_key = italic;
         self.bold_italic_key = bold_italic;
         self.metrics = metrics;
+        self.shaped_cache = Default::default();
+        self.fonts = Default::default();
+        self.ligatures = font.ligatures;
+        self.font_features = if font.ligatures {
+            Box::new([Feature::new(b"liga", 1, ..), Feature::new(b"calt", 1, ..)])
+        } else {
+            Box::new([])
+        };
         self.builtin_box_drawing = font.builtin_box_drawing;
 
         Ok(())

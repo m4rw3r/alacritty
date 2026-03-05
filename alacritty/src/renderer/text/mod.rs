@@ -1,5 +1,5 @@
 use bitflags::bitflags;
-use crossfont::{GlyphKey, RasterizedGlyph};
+use crossfont::{FontKey, GlyphKey, RasterizedGlyph};
 
 use alacritty_terminal::term::cell::Flags;
 
@@ -46,6 +46,111 @@ enum RenderingPass {
     SubpixelPass3 = 3,
 }
 
+#[derive(Clone, Copy)]
+struct RunStyle {
+    line: usize,
+    fg: crate::display::color::Rgb,
+    bg: crate::display::color::Rgb,
+    bg_alpha: f32,
+    flags: Flags,
+}
+
+impl RunStyle {
+    #[inline]
+    fn from_cell(cell: &RenderableCell) -> Self {
+        Self {
+            line: cell.point.line,
+            fg: cell.fg,
+            bg: cell.bg,
+            bg_alpha: cell.bg_alpha,
+            flags: cell.flags,
+        }
+    }
+
+    #[inline]
+    fn matches(self, cell: &RenderableCell) -> bool {
+        self.line == cell.point.line
+            && self.fg == cell.fg
+            && self.bg == cell.bg
+            && (self.bg_alpha - cell.bg_alpha).abs() < f32::EPSILON
+            && self.flags == cell.flags
+    }
+}
+
+pub(in crate::renderer) struct TextRun {
+    style: RunStyle,
+    cells: Vec<RenderableCell>,
+    text: String,
+    last_column: usize,
+    last_is_wide: bool,
+}
+
+impl TextRun {
+    fn new(cell: RenderableCell) -> Self {
+        let mut run = Self {
+            style: RunStyle::from_cell(&cell),
+            cells: Vec::new(),
+            text: String::new(),
+            last_column: 0,
+            last_is_wide: false,
+        };
+        run.push(cell);
+        run
+    }
+
+    #[inline]
+    fn can_extend(&self, cell: &RenderableCell) -> bool {
+        if !self.style.matches(cell) {
+            return false;
+        }
+
+        let expected_column = self.last_column + usize::from(self.last_is_wide) + 1;
+        cell.point.column.0 == expected_column
+    }
+
+    #[inline]
+    fn shape_character(cell: &RenderableCell) -> char {
+        if cell.flags.contains(Flags::HIDDEN) || cell.character == '\t' {
+            ' '
+        } else {
+            cell.character
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, cell: RenderableCell) {
+        self.text.push(Self::shape_character(&cell));
+        self.last_column = cell.point.column.0;
+        self.last_is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+        self.cells.push(cell);
+    }
+}
+
+fn split_text_runs<I: Iterator<Item = RenderableCell>>(cells: I) -> Vec<TextRun> {
+    let mut runs = Vec::new();
+    let mut current: Option<TextRun> = None;
+
+    for cell in cells {
+        if let Some(mut run) = current {
+            if run.can_extend(&cell) {
+                run.push(cell);
+                current = Some(run);
+            } else {
+                runs.push(run);
+                current = Some(TextRun::new(cell));
+            }
+        } else {
+            current = Some(TextRun::new(cell));
+        }
+    }
+
+    if let Some(run) = current {
+        runs.push(run);
+    }
+
+    runs
+}
+
 pub trait TextRenderer<'a> {
     type Shader: TextShader;
     type RenderBatch: TextRenderBatch;
@@ -61,9 +166,19 @@ pub trait TextRenderer<'a> {
         glyph_cache: &'a mut GlyphCache,
         cells: I,
     ) {
+        if !glyph_cache.ligatures_enabled() {
+            self.with_api(size_info, |mut api| {
+                for cell in cells {
+                    api.draw_cell(cell, glyph_cache, size_info);
+                }
+            });
+            return;
+        }
+
+        let text_runs = split_text_runs(cells);
         self.with_api(size_info, |mut api| {
-            for cell in cells {
-                api.draw_cell(cell, glyph_cache, size_info);
+            for text_run in text_runs {
+                api.draw_text_run(text_run, glyph_cache, size_info);
             }
         })
     }
@@ -131,6 +246,61 @@ pub trait TextRenderApi<T: TextRenderBatch>: LoadGlyph {
         }
     }
 
+    fn determine_font_key(flags: Flags, glyph_cache: &GlyphCache) -> FontKey {
+        match flags & Flags::BOLD_ITALIC {
+            Flags::BOLD_ITALIC => glyph_cache.bold_italic_key,
+            Flags::ITALIC => glyph_cache.italic_key,
+            Flags::BOLD => glyph_cache.bold_key,
+            _ => glyph_cache.font_key,
+        }
+    }
+
+    fn render_zero_widths<I>(
+        &mut self,
+        zero_width_chars: I,
+        cell: &RenderableCell,
+        font_key: FontKey,
+        glyph_cache: &mut GlyphCache,
+        size_info: &SizeInfo,
+    ) where
+        I: Iterator<Item = char>,
+    {
+        for character in zero_width_chars {
+            let glyph_key = GlyphKey { font_key, size: glyph_cache.font_size, character };
+            let glyph = glyph_cache.get(glyph_key, self, false);
+            self.add_render_item(cell, &glyph, size_info);
+        }
+    }
+
+    fn draw_text_run(&mut self, text_run: TextRun, glyph_cache: &mut GlyphCache, size_info: &SizeInfo) {
+        let hidden = text_run.style.flags.contains(Flags::HIDDEN);
+        let font_key = Self::determine_font_key(text_run.style.flags, glyph_cache);
+
+        let Some(shaped_glyphs) = (!hidden)
+            .then(|| glyph_cache.shape_run(&text_run.text, font_key, self))
+            .flatten()
+        else {
+            for cell in text_run.cells {
+                self.draw_cell(cell, glyph_cache, size_info);
+            }
+            return;
+        };
+
+        for (index, cell) in text_run.cells.into_iter().enumerate() {
+            let glyph = shaped_glyphs.get(index).copied().unwrap_or_default();
+            self.add_render_item(&cell, &glyph, size_info);
+
+            let zero_width_chars = cell
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.zerowidth.as_ref())
+                .map(|chars| chars.iter().copied().filter(|character| *character != ' '))
+                .into_iter()
+                .flatten();
+            self.render_zero_widths(zero_width_chars, &cell, font_key, glyph_cache, size_info);
+        }
+    }
+
     /// Draw cell.
     fn draw_cell(
         &mut self,
@@ -138,37 +308,26 @@ pub trait TextRenderApi<T: TextRenderBatch>: LoadGlyph {
         glyph_cache: &mut GlyphCache,
         size_info: &SizeInfo,
     ) {
-        // Get font key for cell.
-        let font_key = match cell.flags & Flags::BOLD_ITALIC {
-            Flags::BOLD_ITALIC => glyph_cache.bold_italic_key,
-            Flags::ITALIC => glyph_cache.italic_key,
-            Flags::BOLD => glyph_cache.bold_key,
-            _ => glyph_cache.font_key,
-        };
+        let font_key = Self::determine_font_key(cell.flags, glyph_cache);
 
-        // Ignore hidden cells and render tabs as spaces to prevent font issues.
         let hidden = cell.flags.contains(Flags::HIDDEN);
         if cell.character == '\t' || hidden {
             cell.character = ' ';
         }
 
-        let mut glyph_key =
-            GlyphKey { font_key, size: glyph_cache.font_size, character: cell.character };
-
-        // Add cell to batch.
+        let glyph_key = GlyphKey { font_key, size: glyph_cache.font_size, character: cell.character };
         let glyph = glyph_cache.get(glyph_key, self, true);
         self.add_render_item(&cell, &glyph, size_info);
 
-        // Render visible zero-width characters.
-        if let Some(zerowidth) =
-            cell.extra.as_mut().and_then(|extra| extra.zerowidth.take().filter(|_| !hidden))
-        {
-            for character in zerowidth {
-                glyph_key.character = character;
-                let glyph = glyph_cache.get(glyph_key, self, false);
-                self.add_render_item(&cell, &glyph, size_info);
-            }
-        }
+        let zero_width_chars = cell
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.zerowidth.as_ref())
+            .filter(|_| !hidden)
+            .map(|chars| chars.iter().copied())
+            .into_iter()
+            .flatten();
+        self.render_zero_widths(zero_width_chars, &cell, font_key, glyph_cache, size_info);
     }
 }
 
