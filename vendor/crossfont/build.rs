@@ -1,4 +1,6 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(ft_set_default_properties_available)");
+
     // This libtool version maps to FreeType version 2.8.0, so we can use
     // `FT_Set_Default_Properties`.
     #[cfg(not(any(target_os = "macos", windows)))]
